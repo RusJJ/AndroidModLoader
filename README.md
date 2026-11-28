@@ -25,7 +25,8 @@ If you need a "base" for the plugin, please check directory named `template_of_m
 Discord Server of this project located here: https://discord.gg/2MY7W39kBg
 
 # Web
-We now have a WEB site everyone may use now! It`s still in progress so everything may look bad: https://aml-mods.ru/
+We have an official website for sharing mods!
+https://mods.by -> https://rusjj.by/mods
 
 # YouTube
 We DO have a YouTube channel but it`s inactive for a reason: https://www.youtube.com/@amloader
