@@ -4,13 +4,14 @@
 #include <mod/logger.h>
 
 #include <jni.h>
+#include <mutex>
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
 #include <unistd.h>
 #include <jnifn.h>
 
-extern int g_nLatestDownloadErrorCode;
+extern thread_local int g_nLatestDownloadErrorCode;
 
 struct JHTTPUtils
 {
@@ -52,6 +53,8 @@ struct JHTTPUtils
 
     inline static bool Initialise()
     {
+        static std::mutex initMutex;
+        std::lock_guard<std::mutex> lock(initMutex);
         if(g_bInit) return true;
 
         JNIEnv* env = GetCurrentJNI();

@@ -17,6 +17,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <pthread.h>
+#include <mutex>
 #include <thread>
 #include <limits.h>
 
@@ -56,7 +57,8 @@ bool g_bCrashAML = false, g_bNoMods = false, g_bSimplerCrashLog = false, g_bNoSP
      g_bNoModsInLog = false, g_bMLSOnlyManualSaves = false, g_bDumpAllThreads = true,
      g_bMoreRegsInfo = true, g_bDumpThreadRegisters = true, g_bDumpJHookSystemData = false;
 int g_nEnableNews, g_nDownloadTimeout;
-int g_nAndroidSDKVersion = 0, g_nFailedToLoad = 0, g_nLatestDownloadErrorCode = 0;
+int g_nAndroidSDKVersion = 0, g_nFailedToLoad = 0;
+thread_local int g_nLatestDownloadErrorCode = 0;
 ConfigEntry* g_pLastNewsId;
 char g_szInternalStoragePath[256]{0},
      g_szAppName[256]{0},
@@ -68,8 +70,7 @@ char g_szInternalStoragePath[256]{0},
      g_szAndroidDataDir[256]{0},
      g_szCfgPath[256]{0},
      g_szFastman92Android[256]{0},
-     g_szDataDirPath[256]{0},
-     g_szNewsString[512]{0};
+     g_szDataDirPath[256]{0};
 const char* g_szDataDir = g_szDataDirPath;
 char g_szUserAgent[256]{0};
 
@@ -519,19 +520,34 @@ void AML_PostLoadLibs()
     }
 }
 
+static char g_szNewsString[512]{0};
+static std::mutex g_NewsMutex;
+
+void CopyNewsString(char* buf, size_t len)
+{
+    std::lock_guard<std::mutex> lock(g_NewsMutex);
+    strxcpy(buf, g_szNewsString, len);
+}
+
 static void LoadNewsAndUpdate(bool bEnableUpdater)
 {
     if(g_nEnableNews > 0)
     {
-        char newsBuf[24]{0};
-        if(aml->DownloadFileToData("https://raw.githubusercontent.com/RusJJ/AndroidModLoader/main/news.txt", g_szNewsString, sizeof(g_szNewsString)) && g_szNewsString[0])
+        char news[sizeof(g_szNewsString)]{0};
+        if(aml->DownloadFileToData("https://raw.githubusercontent.com/RusJJ/AndroidModLoader/main/news.txt", news, sizeof(news)) && news[0])
         {
-            memcpy(newsBuf, g_szNewsString, 16);
+            {
+                std::lock_guard<std::mutex> lock(g_NewsMutex);
+                strxcpy(g_szNewsString, news, sizeof(g_szNewsString));
+            }
+
+            char newsBuf[24]{0};
+            memcpy(newsBuf, news, 16);
             if(strncmp(g_pLastNewsId->GetString(), newsBuf, 16) != 0)
             {
                 for(int i = 0; i < g_nEnableNews; ++i)
                 {
-                    aml->ShowToast(true, "%s", g_szNewsString);
+                    aml->ShowToast(true, "%s", news);
                 }
 
                 newsBuf[16] = '|'; // Anti- news spamming :p
@@ -603,6 +619,12 @@ void StartAMLRightNow(const char* libsArray = NULL)
         logger->Error("AML Library should be loaded in \"onCreate\" or by injecting it directly into the main game library!");
         return;
     }
+
+    #ifdef AML32
+        snprintf(g_szUserAgent, sizeof(g_szUserAgent), "AndroidModLoader/v%s (Android; ARM; ARM32)", amlmodinfo->VersionString());
+    #else
+        snprintf(g_szUserAgent, sizeof(g_szUserAgent), "AndroidModLoader/v%s (Android; ARM; ARM64)", amlmodinfo->VersionString());
+    #endif
 
     // Preload libs
     AML_InitLibs(libsArray);
@@ -803,9 +825,7 @@ void StartAMLRightNow(const char* libsArray = NULL)
     if(bHasChangedCfgAuthor) g_pAML->AddFeature("STEALER"); // For fun
     if(!logger->HasOutput()) g_pAML->AddFeature("NOLOGGING");
     
-    /* A slow network should not hold the game's loading. Mod updates apply on the next launch anyway */
     if(bEnableUpdater) g_pAML->AddFeature("UPDATER");
-    std::thread(LoadNewsAndUpdate, bEnableUpdater).detach();
     
     /* All mods are sorted and should be loaded! */
     if(!g_bNoMods)
@@ -818,12 +838,6 @@ void StartAMLRightNow(const char* libsArray = NULL)
     }
     pLastModProcessed = NULL;
 
-    #ifdef AML32
-        snprintf(g_szUserAgent, sizeof(g_szUserAgent), "AndroidModLoader/v%s (Android; ARM; ARM32)", amlmodinfo->VersionString());
-    #else
-        snprintf(g_szUserAgent, sizeof(g_szUserAgent), "AndroidModLoader/v%s (Android; ARM; ARM64)", amlmodinfo->VersionString());
-    #endif
-
     /* Fake crash for crash handler testing (does not work?) */
     //if(g_bCrashAML) __builtin_trap(); // Dont let really weird guys to use this...
 
@@ -831,6 +845,12 @@ void StartAMLRightNow(const char* libsArray = NULL)
     AML_PostLoadLibs();
 
     g_bAMLStarted = true;
+
+    // The updater needs the callbacks registered during mod startup.
+    if(g_nEnableNews > 0 || (bEnableUpdater && !g_bNoMods))
+    {
+        std::thread(LoadNewsAndUpdate, bEnableUpdater).detach();
+    }
 }
 
 
@@ -845,34 +865,50 @@ extern "C" JNIEXPORT void JNICALL Java_net_rusjj_amlcore_launchAMLCore(JNIEnv *e
     if(szLibsArray) env->ReleaseStringUTFChars(libsArray, szLibsArray);
 }
 
-static ALooper* g_pJavaUILooper = NULL;
-static int g_aJavaUIPipes[2];
+static int g_nJavaUIPipe = -1;
 struct JavaUIThreadTask { void (*fn)(void*); void* data; };
 static int JavaUIThreadLoop(int fd, int events, void* data)
 {
     JavaUIThreadTask task;
-    if(read(fd, &task, sizeof(JavaUIThreadTask)) == sizeof(JavaUIThreadTask) && task.fn != NULL)
+    ssize_t result;
+    do
     {
-        task.fn(task.data);
+        result = read(fd, &task, sizeof(task));
     }
+    while(result < 0 && errno == EINTR);
+
+    if(result == (ssize_t)sizeof(task) && task.fn != NULL) task.fn(task.data);
     return 1;
 }
 static void InitJavaUIThreadLooper()
 {
-    g_pJavaUILooper = ALooper_forThread();
-    if(g_pJavaUILooper)
+    ALooper* looper = ALooper_forThread();
+    int pipes[2];
+    if(!looper || pipe2(pipes, O_NONBLOCK | O_CLOEXEC) != 0) return;
+
+    if(ALooper_addFd(looper, pipes[0], ALOOPER_POLL_CALLBACK, ALOOPER_EVENT_INPUT, JavaUIThreadLoop, NULL) != 1)
     {
-        ALooper_acquire(g_pJavaUILooper);
-        pipe(g_aJavaUIPipes);
-        ALooper_addFd(g_pJavaUILooper, g_aJavaUIPipes[0], ALOOPER_POLL_CALLBACK, ALOOPER_EVENT_INPUT, JavaUIThreadLoop, NULL);
+        close(pipes[0]);
+        close(pipes[1]);
+        return;
     }
+
+    ALooper_acquire(looper);
+    g_nJavaUIPipe = pipes[1];
 }
 bool PushToJavaUIThread(void (*fn)(void*), void* data)
 {
-    if(!g_pJavaUILooper || !fn) return false;
+    if(g_nJavaUIPipe < 0 || !fn) return false;
 
     JavaUIThreadTask task = { fn, data };
-    return ( write(g_aJavaUIPipes[1], &task, sizeof(task)) == sizeof(task) );
+    ssize_t result;
+    do
+    {
+        result = write(g_nJavaUIPipe, &task, sizeof(task));
+    }
+    while(result < 0 && errno == EINTR);
+
+    return result == (ssize_t)sizeof(task);
 }
 JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *reserved)
 {

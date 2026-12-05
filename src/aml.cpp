@@ -35,12 +35,13 @@ JMD5 g_MD5;
 char g_szAMLFeatures[2048] = "AML ARMPATCH HOOK CONFIG INTERFACE GLOSS ";
 extern char g_szAppName[256], g_szFakeAppName[256], g_szNativeLibPath[512];
 extern char g_szCfgPath[256], g_szAndroidDataDir[256], g_szAndroidDataRootDir[256];
-extern char g_szInternalStoragePath[256], g_szInternalModsDir[256], g_szNewsString[512];
+extern char g_szInternalStoragePath[256], g_szInternalModsDir[256];
 extern char g_szUserAgent[256];
 extern const char* g_szDataDir;
 extern jobject appContext;
 extern bool g_bEnableFileDownloads, g_bMLSOnlyManualSaves;
-extern int g_nDownloadTimeout, g_nFailedToLoad, g_nLatestDownloadErrorCode;
+extern int g_nDownloadTimeout, g_nFailedToLoad;
+extern thread_local int g_nLatestDownloadErrorCode;
 extern pid_t g_MainThreadID;
 
 extern JavaVM *g_pJavaVM;
@@ -50,6 +51,7 @@ jobject GetCurrentContext();
 jobject GetCurrentActivity();
 AAssetManager* GetCurrentAssetManager();
 bool PushToJavaUIThread(void (*fn)(void*), void* data);
+void CopyNewsString(char* buf, size_t len);
 
 template<typename T>
 static LocalRef<T> MakeJNILocalRef(JNIEnv* env, T ref)
@@ -1023,7 +1025,7 @@ jobject AML::GetCurrentActivity()
 
 void AML::GetNewsString(char* buf, size_t len)
 {
-    strxcpy(buf, g_szNewsString, len);
+    CopyNewsString(buf, len);
 }
 
 int AML::GetAndroidSystemResID(const char* innerClass, const char* fieldName)

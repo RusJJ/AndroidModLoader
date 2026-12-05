@@ -5,7 +5,8 @@
 #include <mod/listitem.h>
 
 extern ModDesc* pLastModProcessed;
-extern int g_nFailedToLoad, g_nLatestDownloadErrorCode;
+extern int g_nFailedToLoad;
+extern thread_local int g_nLatestDownloadErrorCode;
 
 Mods* listMods = NULL;
 LIST_START(Mods)
