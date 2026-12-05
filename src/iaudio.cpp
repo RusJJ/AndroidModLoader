@@ -191,7 +191,7 @@ static bool MixStream(AudioVoice& v, AudioStream* st, float* out, int32_t frames
         out[i * 2 + 1] += (a[1] + (b[1] - a[1]) * frac) * vol;
         v.fPos += step;
     }
-    size_t consumed = (size_t)v.fPos;
+    size_t consumed = std::min((size_t)v.fPos, avail);
     v.fPos -= consumed;
     st->readPos = r + consumed;
     return bEnded;

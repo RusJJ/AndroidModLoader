@@ -46,14 +46,14 @@ DECL_HOOKv(__aml_log_vprint, int prio, const char *tag, const char *fmt, va_list
 
     thread_local char text[4096];
     vsnprintf(text, sizeof(text), fmt, ap);
-    __aml_log_print(prio, tag, text);
+    __aml_log_print(prio, tag, "%s", text);
 
     if(bAndroidLog_OnlyImportant && !IsImportantLogLevel(prio)) return;
 
     time_t rawtime;
     time ( &rawtime );
 
-    oAndroidLogFile << asctime(localtime ( &rawtime )) << " [" << tag << "][" << EnumPriority(prio) << "] " << text << std::endl << std::endl;
+    oAndroidLogFile << asctime(localtime ( &rawtime )) << " [" << tag << "][" << EnumPriority(prio) << "] " << text << "\n\n";
     oAndroidLogFile.flush();
 }
 
