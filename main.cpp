@@ -51,6 +51,8 @@
     #endif
 #endif
 
+#define MOD_FILE_MODE (S_IRUSR | S_IWUSR | S_IXUSR | S_IRGRP | S_IWGRP | S_IXGRP)
+
 pid_t g_MainThreadID = 0;
 bool g_bShowUpdatedToast, g_bShowUpdateFailedToast, g_bEnableFileDownloads;
 bool g_bCrashAML = false, g_bNoMods = false, g_bSimplerCrashLog = false, g_bNoSPInLog = false,
@@ -59,7 +61,7 @@ bool g_bCrashAML = false, g_bNoMods = false, g_bSimplerCrashLog = false, g_bNoSP
 int g_nEnableNews, g_nDownloadTimeout;
 int g_nAndroidSDKVersion = 0, g_nFailedToLoad = 0;
 thread_local int g_nLatestDownloadErrorCode = 0;
-ConfigEntry* g_pLastNewsId;
+ConfigEntry* g_pLastNewsId = NULL;
 char g_szInternalStoragePath[256]{0},
      g_szAppName[256]{0},
      g_szFakeAppName[256]{0},
@@ -120,76 +122,134 @@ inline void __pathback(char *str)
 
 inline bool EndsWith(const char* base, const char* str)
 {
-    int blen = strlen(base), slen = strlen(str);
+    size_t blen = strlen(base), slen = strlen(str);
     return (blen >= slen) && (!strcmp(base + blen - slen, str));
 }
 
 inline bool EndsWithSO(const char* base)
 {
-    int blen = strlen(base);
+    size_t blen = strlen(base);
     return (blen >= 3) && (!strcmp(base + blen - 3, ".so"));
+}
+
+inline bool RemoveTempFile(const char* path)
+{
+    if(unlink(path) == 0 || errno == ENOENT) return true;
+    if(errno == EACCES || errno == EPERM)
+    {
+        chmod(path, MOD_FILE_MODE); // XMDS
+        if(unlink(path) == 0 || errno == ENOENT) return true;
+    }
+    return false;
+}
+
+inline int OpenDestFile(const char* dest, mode_t mode)
+{
+    int outFd = open(dest, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
+    if(outFd < 0 && (errno == EACCES || errno == EPERM))
+    {
+        chmod(dest, MOD_FILE_MODE);
+        unlink(dest);
+        outFd = open(dest, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
+    }
+    return outFd;
 }
 
 // Is this actually faster, bruh?
 // P.S. Yeah, it is!
-inline bool CopyFileFaster(const char* file, const char* dest)
+inline bool CopyFileFaster(const char* file, const char* dest, bool execMode = false)
 {
     int inFd = open(file, O_RDONLY | O_CLOEXEC);
     if(inFd < 0) return false;
     struct stat statBuf;
-    fstat(inFd, &statBuf);
-    int outFd = open(dest, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, statBuf.st_mode);
+    if(fstat(inFd, &statBuf) != 0)
+    {
+        close(inFd);
+        return false;
+    }
+    int outFd = OpenDestFile(dest, execMode ? MOD_FILE_MODE : statBuf.st_mode);
     if(outFd < 0)
     {
         close(inFd);
         return false;
     }
+    if(execMode) fchmod(outFd, MOD_FILE_MODE);
 
     off_t bytesLeft = statBuf.st_size;
     unsigned char errors = 0;
     while(bytesLeft > 0)
     {
-        ssize_t bytesCopied = sendfile(outFd, inFd, NULL, bytesLeft);
+        size_t chunk = (bytesLeft > (off_t)0x7FFF0000) ? (size_t)0x7FFF0000 : (size_t)bytesLeft;
+        ssize_t bytesCopied = sendfile(outFd, inFd, NULL, chunk);
         if(bytesCopied > 0) bytesLeft -= bytesCopied;
         else if(bytesCopied == 0) break;
         else
         {
             ++errors;
-            if(errors < 5 && (errno == EINTR || errno == EAGAIN) ) continue;
-            break; // Unrecoveable error here.
+            if(errors < 5 && (errno == EINTR || errno == EAGAIN)) continue;
+            break; // Unrecoverable error here.
         }
     }
 
+    int closeErr = close(outFd);
     close(inFd);
-    close(outFd);
-    return (bytesLeft <= 0);
-}
-// Slower version (because it copies the file contents byte-by-byte)
-inline bool CopyFile(const char* file, const char* dest)
-{
-    FILE* source = fopen(file, "rb");
-    if(source == NULL) return false;
-    FILE* target = fopen(dest, "wb");
-    if(target == NULL) 
+    if(bytesLeft > 0 || closeErr != 0)
     {
-        fclose(source);
+        unlink(dest);
         return false;
     }
-
-    int ch;
-    while((ch = fgetc(source)) != EOF)
+    return true;
+}
+// Buffered fallback version
+inline bool CopyFile(const char* file, const char* dest, bool execMode = false)
+{
+    int inFd = open(file, O_RDONLY | O_CLOEXEC);
+    if(inFd < 0) return false;
+    struct stat statBuf;
+    mode_t mode = (execMode || fstat(inFd, &statBuf) != 0) ? MOD_FILE_MODE : statBuf.st_mode;
+    int outFd = OpenDestFile(dest, mode);
+    if(outFd < 0)
     {
-        if(fputc(ch, target) == EOF)
+        close(inFd);
+        return false;
+    }
+    if(execMode) fchmod(outFd, MOD_FILE_MODE);
+
+    char copyBuf[65536];
+    bool success = true;
+    for(;;)
+    {
+        ssize_t nRead = read(inFd, copyBuf, sizeof(copyBuf));
+        if(nRead == 0) break;
+        if(nRead < 0)
         {
-            fclose(source);
-            fclose(target);
-            return false;
+            if(errno == EINTR) continue;
+            success = false;
+            break;
         }
+        ssize_t written = 0;
+        while(written < nRead)
+        {
+            ssize_t nWritten = write(outFd, copyBuf + written, (size_t)(nRead - written));
+            if(nWritten > 0) written += nWritten;
+            else if(nWritten < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+            else
+            {
+                success = false;
+                break;
+            }
+        }
+        if(!success) break;
     }
 
-    bool success = !ferror(source) && !ferror(target) && (fclose(target) == 0);
-    fclose(source);
-    return success;
+    int closeErr = close(outFd);
+    close(inFd);
+    if(!success || closeErr != 0)
+    {
+        unlink(dest);
+        return false;
+    }
+    return true;
 }
 
 bool AML_CopyFile(const char* file, const char* dest)
@@ -240,14 +300,17 @@ void LoadMods(const char* path)
 
     char buf[AML_PATH_MAX], dataBuf[AML_PATH_MAX];
     DIR* dir = opendir(path);
-    if (dir != NULL)
+    if(dir != NULL)
     {
         logger->Info("Loading mods from %s", path);
         struct dirent *diread; void* handle;
         const char* gameName = HasFakeAppName() ? g_szFakeAppName : g_szAppName;
-        while ((diread = readdir(dir)) != NULL)
+        while((diread = readdir(dir)) != NULL)
         {
             if(diread->d_name[0] == '.' && (diread->d_name[1] == '.' || diread->d_name[1] == 0)) continue; // Skip . and ..
+#ifdef DT_DIR
+            if(diread->d_type == DT_DIR) continue;
+#endif
             if(!EndsWithSO(diread->d_name))
             {
                 // Useless info for us
@@ -262,23 +325,18 @@ void LoadMods(const char* path)
                 logger->Error("Skipping mod %s: path is too long", diread->d_name);
                 continue;
             }
-            
-            //unlink(dataBuf);
-            chmod(dataBuf, S_IRUSR | S_IWUSR | S_IXUSR | S_IRGRP | S_IWGRP | S_IXGRP); // XMDS
-            int removeStatus = remove(dataBuf);
-            //if(removeStatus != 0) logger->Error("Failed to remove temp mod file! This might break the mod loading. Error %d", removeStatus);
-            if(!CopyFileFaster(buf, dataBuf) && !CopyFile(buf, dataBuf))
+
+            if(!CopyFileFaster(buf, dataBuf, true) && !CopyFile(buf, dataBuf, true))
             {
                 logger->Error("File %s is failed to be copied! :(", diread->d_name);
                 continue;
             }
-            chmod(dataBuf, S_IRUSR | S_IWUSR | S_IXUSR | S_IRGRP | S_IWGRP | S_IXGRP);
 
             handle = dlopen(dataBuf, RTLD_NOW); // Load it to the RAM
             if(!handle)
             {
                 logger->Error("Failed to load mod %s: %s", diread->d_name, dlerror());
-                remove(dataBuf);
+                RemoveTempFile(dataBuf);
                 continue;
             }
             
@@ -314,9 +372,10 @@ void LoadMods(const char* path)
             {
                 dlclose(handle);
             }
-            //unlink(dataBuf);
-            removeStatus = remove(dataBuf);
-            if(removeStatus != 0) logger->Error("Failed to remove temp mod file! This might break the mod loading. Error %d", removeStatus);
+            if(!RemoveTempFile(dataBuf))
+            {
+                logger->Error("Failed to remove temp mod file! This might break the mod loading. Error %d", errno);
+            }
         }
         closedir(dir);
     }
@@ -367,8 +426,10 @@ JNIEnv* GetCurrentJNI()
 
 // https://stackoverflow.com/questions/46869901/how-to-get-the-android-context-instance-when-calling-jni-method
 jobject g_GlobalContext = NULL;
+static std::mutex g_ContextMutex;
 jobject GetCurrentContext()
 {
+    std::lock_guard<std::mutex> lock(g_ContextMutex);
     if(g_GlobalContext) return g_GlobalContext;
 
     JNIEnv* env = GetCurrentJNI();
@@ -379,31 +440,44 @@ jobject GetCurrentContext()
     jmethodID currentActivityThread = env->GetStaticMethodID(activityThread, "currentActivityThread", "()Landroid/app/ActivityThread;");
     if(!currentActivityThread) { if(env->ExceptionCheck()) env->ExceptionClear(); env->DeleteLocalRef(activityThread); return NULL; }
     jobject activityThreadObj = env->CallStaticObjectMethod(activityThread, currentActivityThread);
-    if(env->ExceptionCheck()) env->ExceptionClear();
+    if(env->ExceptionCheck()) { env->ExceptionClear(); activityThreadObj = NULL; }
     if(!activityThreadObj) { env->DeleteLocalRef(activityThread); return NULL; }
     jmethodID getApplication = env->GetMethodID(activityThread, "getApplication", "()Landroid/app/Application;");
     if(!getApplication) { if(env->ExceptionCheck()) env->ExceptionClear(); env->DeleteLocalRef(activityThreadObj); env->DeleteLocalRef(activityThread); return NULL; }
 
     jobject localContext = env->CallObjectMethod(activityThreadObj, getApplication);
-    if(env->ExceptionCheck()) env->ExceptionClear();
-    if(localContext) g_GlobalContext = env->NewGlobalRef(localContext);
-    if(localContext) env->DeleteLocalRef(localContext);
+    if(env->ExceptionCheck()) { env->ExceptionClear(); localContext = NULL; }
+    if(localContext)
+    {
+        g_GlobalContext = env->NewGlobalRef(localContext);
+        env->DeleteLocalRef(localContext);
+    }
     env->DeleteLocalRef(activityThreadObj);
     env->DeleteLocalRef(activityThread);
     return g_GlobalContext;
 }
 
 jobject g_GlobalActivity = NULL;
+static std::mutex g_ActivityMutex;
 jobject GetCurrentActivity()
 {
+    std::lock_guard<std::mutex> lock(g_ActivityMutex);
     if(g_GlobalActivity) return g_GlobalActivity;
 
     JNIEnv* env = GetCurrentJNI();
     if(!env) return NULL;
 
     jclass activityThreadClass = env->FindClass("android/app/ActivityThread");
+    if(!activityThreadClass) { if(env->ExceptionCheck()) env->ExceptionClear(); return NULL; }
     jmethodID currentActivityThreadMethod = env->GetStaticMethodID(activityThreadClass, "currentActivityThread", "()Landroid/app/ActivityThread;");
+    if(!currentActivityThreadMethod)
+    {
+        if(env->ExceptionCheck()) env->ExceptionClear();
+        env->DeleteLocalRef(activityThreadClass);
+        return NULL;
+    }
     jobject activityThreadObj = env->CallStaticObjectMethod(activityThreadClass, currentActivityThreadMethod);
+    if(env->ExceptionCheck()) { env->ExceptionClear(); activityThreadObj = NULL; }
     if(!activityThreadObj)
     {
         env->DeleteLocalRef(activityThreadClass);
@@ -413,13 +487,14 @@ jobject GetCurrentActivity()
     jfieldID mActivitiesField = env->GetFieldID(activityThreadClass, "mActivities", "Landroid/util/ArrayMap;");
     if(!mActivitiesField)
     {
-        env->ExceptionClear();
+        if(env->ExceptionCheck()) env->ExceptionClear();
         env->DeleteLocalRef(activityThreadObj);
         env->DeleteLocalRef(activityThreadClass);
         return NULL;
     }
     
     jobject mActivities = env->GetObjectField(activityThreadObj, mActivitiesField);
+    if(env->ExceptionCheck()) { env->ExceptionClear(); mActivities = NULL; }
     if(!mActivities)
     {
         env->DeleteLocalRef(activityThreadObj);
@@ -429,8 +504,19 @@ jobject GetCurrentActivity()
 
     jclass arrayMapClass = env->GetObjectClass(mActivities);
     jmethodID isEmptyMethod = env->GetMethodID(arrayMapClass, "isEmpty", "()Z");
+    if(!isEmptyMethod)
+    {
+        if(env->ExceptionCheck()) env->ExceptionClear();
+        env->DeleteLocalRef(arrayMapClass);
+        env->DeleteLocalRef(mActivities);
+        env->DeleteLocalRef(activityThreadObj);
+        env->DeleteLocalRef(activityThreadClass);
+        return NULL;
+    }
     
-    if(env->CallBooleanMethod(mActivities, isEmptyMethod))
+    jboolean isEmpty = env->CallBooleanMethod(mActivities, isEmptyMethod);
+    if(env->ExceptionCheck()) { env->ExceptionClear(); isEmpty = JNI_TRUE; }
+    if(isEmpty)
     {
         env->DeleteLocalRef(arrayMapClass);
         env->DeleteLocalRef(mActivities);
@@ -440,7 +526,17 @@ jobject GetCurrentActivity()
     }
 
     jmethodID valueAtMethod = env->GetMethodID(arrayMapClass, "valueAt", "(I)Ljava/lang/Object;");
+    if(!valueAtMethod)
+    {
+        if(env->ExceptionCheck()) env->ExceptionClear();
+        env->DeleteLocalRef(arrayMapClass);
+        env->DeleteLocalRef(mActivities);
+        env->DeleteLocalRef(activityThreadObj);
+        env->DeleteLocalRef(activityThreadClass);
+        return NULL;
+    }
     jobject activityClientRecord = env->CallObjectMethod(mActivities, valueAtMethod, 0);
+    if(env->ExceptionCheck()) { env->ExceptionClear(); activityClientRecord = NULL; }
     if(!activityClientRecord)
     {
         env->DeleteLocalRef(arrayMapClass);
@@ -452,8 +548,20 @@ jobject GetCurrentActivity()
 
     jclass acrClass = env->GetObjectClass(activityClientRecord);
     jfieldID activityField = env->GetFieldID(acrClass, "activity", "Landroid/app/Activity;");
-    g_GlobalActivity = env->GetObjectField(activityClientRecord, activityField);
-    if(g_GlobalActivity) g_GlobalActivity = env->NewGlobalRef(g_GlobalActivity);
+    if(activityField)
+    {
+        jobject localActivity = env->GetObjectField(activityClientRecord, activityField);
+        if(env->ExceptionCheck()) { env->ExceptionClear(); localActivity = NULL; }
+        if(localActivity)
+        {
+            g_GlobalActivity = env->NewGlobalRef(localActivity);
+            env->DeleteLocalRef(localActivity);
+        }
+    }
+    else if(env->ExceptionCheck())
+    {
+        env->ExceptionClear();
+    }
 
     env->DeleteLocalRef(arrayMapClass);
     env->DeleteLocalRef(mActivities);
@@ -543,7 +651,7 @@ static void LoadNewsAndUpdate(bool bEnableUpdater)
 
             char newsBuf[24]{0};
             memcpy(newsBuf, news, 16);
-            if(strncmp(g_pLastNewsId->GetString(), newsBuf, 16) != 0)
+            if(g_pLastNewsId && strncmp(g_pLastNewsId->GetString(), newsBuf, 16) != 0)
             {
                 for(int i = 0; i < g_nEnableNews; ++i)
                 {
@@ -555,8 +663,12 @@ static void LoadNewsAndUpdate(bool bEnableUpdater)
                 g_pLastNewsId->SetString(newsBuf);
                 cfg->Save();
             }
-            delete g_pLastNewsId;
         }
+    }
+    if(g_pLastNewsId)
+    {
+        delete g_pLastNewsId;
+        g_pLastNewsId = NULL;
     }
     if(bEnableUpdater)
     {
@@ -768,9 +880,17 @@ void StartAMLRightNow(const char* libsArray = NULL)
         else
         {
             jclass versionClass = g_env->FindClass("android/os/Build$VERSION");
-            jfieldID sdkIntFieldID = g_env->GetStaticFieldID(versionClass, "SDK_INT", "I");
-            g_nAndroidSDKVersion = g_env->GetStaticIntField(versionClass, sdkIntFieldID);
-            g_env->DeleteLocalRef(versionClass);
+            if(versionClass)
+            {
+                jfieldID sdkIntFieldID = g_env->GetStaticFieldID(versionClass, "SDK_INT", "I");
+                if(sdkIntFieldID) g_nAndroidSDKVersion = g_env->GetStaticIntField(versionClass, sdkIntFieldID);
+                if(g_env->ExceptionCheck()) g_env->ExceptionClear();
+                g_env->DeleteLocalRef(versionClass);
+            }
+            else if(g_env->ExceptionCheck())
+            {
+                g_env->ExceptionClear();
+            }
         }
     }
 
@@ -849,7 +969,12 @@ void StartAMLRightNow(const char* libsArray = NULL)
     // The updater needs the callbacks registered during mod startup.
     if(g_nEnableNews > 0 || (bEnableUpdater && !g_bNoMods))
     {
-        std::thread(LoadNewsAndUpdate, bEnableUpdater).detach();
+        std::thread(LoadNewsAndUpdate, bEnableUpdater && !g_bNoMods).detach();
+    }
+    else if(g_pLastNewsId)
+    {
+        delete g_pLastNewsId;
+        g_pLastNewsId = NULL;
     }
 }
 
@@ -869,15 +994,36 @@ static int g_nJavaUIPipe = -1;
 struct JavaUIThreadTask { void (*fn)(void*); void* data; };
 static int JavaUIThreadLoop(int fd, int events, void* data)
 {
-    JavaUIThreadTask task;
-    ssize_t result;
-    do
+    if(events & (ALOOPER_EVENT_ERROR | ALOOPER_EVENT_HANGUP))
     {
-        result = read(fd, &task, sizeof(task));
+        close(fd);
+        return 0;
     }
-    while(result < 0 && errno == EINTR);
 
-    if(result == (ssize_t)sizeof(task) && task.fn != NULL) task.fn(task.data);
+    JavaUIThreadTask task;
+    for(int i = 0; i < 32; ++i)
+    {
+        ssize_t result;
+        do
+        {
+            result = read(fd, &task, sizeof(task));
+        }
+        while(result < 0 && errno == EINTR);
+
+        if(result == (ssize_t)sizeof(task))
+        {
+            if(task.fn != NULL) task.fn(task.data);
+        }
+        else if(result == 0)
+        {
+            close(fd);
+            return 0;
+        }
+        else
+        {
+            break;
+        }
+    }
     return 1;
 }
 static void InitJavaUIThreadLooper()
