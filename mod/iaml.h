@@ -132,6 +132,7 @@ public:
     typedef void(*MultiChoiceDialogCallback)(const bool* checked, int count, void* data);
     typedef void(*SliderDialogCallback)(bool ok, int value, void* data);
     typedef void(*LifecycleCallback)(int event, void* data);
+    typedef void(*DownloadCallback)(bool success, int errorCode, void* data);
 
 public:
     /* AML 1.0.0.0 */
@@ -335,6 +336,7 @@ public:
     virtual void        SetOverlayStyle(int id, const DialogStyle* style); // DialogStyle::gravity aligns the lines here
     virtual void        ShowOverlay(int id, int fadeMs = 300, int slide = OVERLAY_SLIDE_NONE, int holdMs = 0); // "slide" is eOverlaySlide. holdMs > 0: hides and removes itself after that, the id cannot be changed from this call on
     virtual void        HideOverlay(int id, int fadeMs = 300, int slide = OVERLAY_SLIDE_NONE, bool remove = false);
+    virtual void        DownloadFile(const char* url, const char* saveto, DownloadCallback cb, void* data = NULL); // Runs on a worker thread, cb is called when done
 
 
     // Inlines (shortcuts for you!)

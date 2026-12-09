@@ -437,6 +437,23 @@ bool AML::DownloadFile(const char* url, const char* saveto)
     return JHTTPUtils::DownloadFile(url, saveto, g_nDownloadTimeout, g_szUserAgent, true);
 }
 
+void AML::DownloadFile(const char* url, const char* saveto, DownloadCallback cb, void* data)
+{
+    if(!g_bEnableFileDownloads || !url || !url[0] || !saveto || !saveto[0])
+    {
+        g_nLatestDownloadErrorCode = 0;
+        if(cb) cb(false, 0, data);
+        return;
+    }
+
+    std::string urlCopy(url), saveCopy(saveto);
+    std::thread([urlCopy = std::move(urlCopy), saveCopy = std::move(saveCopy), cb, data]()
+    {
+        bool ok = JHTTPUtils::DownloadFile(urlCopy.c_str(), saveCopy.c_str(), g_nDownloadTimeout, g_szUserAgent, true);
+        if(cb) cb(ok, g_nLatestDownloadErrorCode, data);
+    }).detach();
+}
+
 bool AML::DownloadFileToData(const char* url, char* out, size_t outLen)
 {
     if(!g_bEnableFileDownloads) return false;

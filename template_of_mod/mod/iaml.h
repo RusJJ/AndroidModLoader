@@ -17,6 +17,8 @@
 #include <android/asset_manager.h>
 #include <android/asset_manager_jni.h>
 
+#define AML_INTERFACE_STR "AMLInterface"
+
 // Because the name was changed to be more understandable
 #define PlaceB PlaceJMP
 
@@ -130,6 +132,7 @@ public:
     typedef void(*MultiChoiceDialogCallback)(const bool* checked, int count, void* data);
     typedef void(*SliderDialogCallback)(bool ok, int value, void* data);
     typedef void(*LifecycleCallback)(int event, void* data);
+    typedef void(*DownloadCallback)(bool success, int errorCode, void* data);
 
 public:
     /* AML 1.0.0.0 */
@@ -333,6 +336,7 @@ public:
     virtual void        SetOverlayStyle(int id, const DialogStyle* style); // DialogStyle::gravity aligns the lines here
     virtual void        ShowOverlay(int id, int fadeMs = 300, int slide = OVERLAY_SLIDE_NONE, int holdMs = 0); // "slide" is eOverlaySlide. holdMs > 0: hides and removes itself after that, the id cannot be changed from this call on
     virtual void        HideOverlay(int id, int fadeMs = 300, int slide = OVERLAY_SLIDE_NONE, bool remove = false);
+    virtual void        DownloadFile(const char* url, const char* saveto, DownloadCallback cb, void* data = NULL); // Runs on a worker thread, cb is called when done
 
 
     // Inlines (shortcuts for you!)
@@ -469,6 +473,40 @@ ReturnType CallVirtual(void* instance, int index, Args... args)
     Fn function = reinterpret_cast<Fn>(vtable[index]);
     
     return function(instance, args...);
+}
+
+class JUTFString
+{
+public:
+    inline JUTFString(jstring jstr, JNIEnv* env = NULL) : m_jStr(jstr), m_szChars(NULL)
+    {
+        m_pEnv = env ? env : aml->GetJNIEnvironment();
+        if(m_pEnv && m_jStr) m_szChars = m_pEnv->GetStringUTFChars(m_jStr, NULL);
+    }
+    inline ~JUTFString()
+    {
+        if(m_pEnv && m_jStr && m_szChars) m_pEnv->ReleaseStringUTFChars(m_jStr, m_szChars);
+    }
+    inline const char* c_str() const { return m_szChars ? m_szChars : ""; }
+    inline operator const char*() const { return c_str(); }
+    inline operator bool() const { return m_szChars != NULL; }
+
+private:
+    JNIEnv* m_pEnv;
+    jstring m_jStr;
+    const char* m_szChars;
+};
+
+inline bool ClearJNIException(JNIEnv* env = NULL)
+{
+    if(!env) env = aml->GetJNIEnvironment();
+    if(env && env->ExceptionCheck())
+    {
+        env->ExceptionDescribe();
+        env->ExceptionClear();
+        return true;
+    }
+    return false;
 }
 
 

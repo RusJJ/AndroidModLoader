@@ -185,6 +185,7 @@ public:
     void        SetOverlayStyle(int id, const DialogStyle* style);
     void        ShowOverlay(int id, int fadeMs = 300, int slide = OVERLAY_SLIDE_NONE, int holdMs = 0);
     void        HideOverlay(int id, int fadeMs = 300, int slide = OVERLAY_SLIDE_NONE, bool remove = false);
+    void        DownloadFile(const char* url, const char* saveto, DownloadCallback cb, void* data = NULL);
 };
 
 extern char g_szAMLFeatures[2048];
