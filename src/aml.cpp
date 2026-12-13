@@ -5,7 +5,6 @@
 #include <modslist.h>
 #include <mls.h>
 #include <unordered_map>
-#include <sstream>
 #include <mutex>
 #include <atomic>
 #include <memory>
@@ -281,66 +280,111 @@ void AML::PlaceBLX(uintptr_t addr, uintptr_t dest)
 #endif
 }
 
-static std::vector<int> ParsePattern(const char* pattern)
+struct PatternByte
 {
-    std::vector<int> bytes;
-    if(!pattern || !pattern[0]) return bytes;
+    size_t offset;
+    uint8_t value;
+};
 
-    std::stringstream ss(pattern);
-    std::string hex;
-    while(ss >> hex)
+static inline int HexNibble(unsigned char c)
+{
+    if(c >= '0' && c <= '9') return c - '0';
+    if(c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if(c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static size_t ParsePattern(const char* pattern, std::vector<PatternByte>& fixed)
+{
+    fixed.clear();
+    if(!pattern || !pattern[0]) return 0;
+
+    size_t len = 0;
+    const char* p = pattern;
+    while(*p)
     {
-        if(hex == "?" || hex == "??")
+        while(*p && isspace((unsigned char)*p)) ++p;
+        if(!*p) break;
+
+        const char* tok = p;
+        while(*p && !isspace((unsigned char)*p)) ++p;
+        size_t n = (size_t)(p - tok);
+
+        if((n == 1 && tok[0] == '?') || (n == 2 && tok[0] == '?' && tok[1] == '?'))
         {
-            bytes.push_back(-1);
+            ++len;
+            continue;
         }
-        else if(hex.size() <= 2 && isxdigit((unsigned char)hex[0]) && 
-                ( hex.size() == 1 || isxdigit((unsigned char)hex[1])) )
+
+        int val = -1;
+        if(n == 1) val = HexNibble((unsigned char)tok[0]);
+        else if(n == 2)
         {
-            bytes.push_back((int)(std::strtoul(hex.c_str(), NULL, 16)));
+            int hi = HexNibble((unsigned char)tok[0]), lo = HexNibble((unsigned char)tok[1]);
+            if(hi >= 0 && lo >= 0) val = (hi << 4) | lo;
         }
-        else
+        if(val < 0)
         {
-            logger->Error("Bad bytes pattern \"%s\" in \"%s\"!", hex.c_str(), pattern);
-            bytes.clear();
+            logger->Error("Bad bytes pattern \"%.*s\" in \"%s\"!", (int)n, tok, pattern);
+            fixed.clear();
+            return 0;
+        }
+        fixed.push_back({ len++, (uint8_t)val });
+    }
+
+    // Prefer a non-00/non-FF byte as the memchr anchor
+    for(size_t i = 0; i < fixed.size(); ++i)
+    {
+        if(fixed[i].value != 0x00 && fixed[i].value != 0xFF)
+        {
+            if(i != 0) std::swap(fixed[0], fixed[i]);
             break;
         }
     }
-    return bytes;
+    return len;
 }
-static bool ComparePattern(const uint8_t* data, const std::vector<int>& parsedPattern)
+
+static inline bool MatchPattern(const uint8_t* data, const std::vector<PatternByte>& fixed, size_t start = 0)
 {
-    for(size_t i = 0; i < parsedPattern.size(); ++i)
+    for(size_t i = start; i < fixed.size(); ++i)
     {
-        if(parsedPattern[i] != -1 && data[i] != parsedPattern[i]) return false;
+        if(data[fixed[i].offset] != fixed[i].value) return false;
     }
     return true;
 }
+
+static const uint8_t* FindPatternNext(const uint8_t* cur, const uint8_t* end, const std::vector<PatternByte>& fixed)
+{
+    if(fixed.empty()) return (cur <= end) ? cur : NULL;
+
+    const size_t anchorOff = fixed[0].offset;
+    const uint8_t anchorVal = fixed[0].value;
+    while(cur <= end)
+    {
+        const uint8_t* hit = (const uint8_t*)memchr(cur + anchorOff, anchorVal, (size_t)(end - cur) + 1);
+        if(!hit) return NULL;
+        const uint8_t* cand = hit - anchorOff;
+        if(MatchPattern(cand, fixed, 1)) return cand;
+        cur = cand + 1;
+    }
+    return NULL;
+}
+
 uintptr_t AML::PatternScan(const char* pattern, const char* soLib)
 {
-    uintptr_t libStart = GetLib(soLib), scanLen = GetLibLength(soLib);
-    return PatternScan(pattern, libStart, scanLen);
+    uintptr_t libStart = GetLib(soLib);
+    if(!libStart) return 0;
+    return PatternScan(pattern, libStart, GetLibLength(soLib));
 }
 
 uintptr_t AML::PatternScan(const char* pattern, uintptr_t libStart, uintptr_t scanLen)
 {
-    std::vector<int> parsedPattern = ParsePattern(pattern);
-    if(parsedPattern.empty()) return 0;
+    std::vector<PatternByte> fixed;
+    size_t patLen = ParsePattern(pattern, fixed);
+    if(!libStart || !patLen || scanLen < patLen) return 0;
 
-    size_t patternLen = parsedPattern.size();
-    if(scanLen < patternLen) return 0;
-
-    uint8_t* scanStart = (uint8_t*)libStart;
-    size_t searchLength = scanLen - patternLen;
-    for(size_t i = 0; i <= searchLength; ++i)
-    {
-        const uint8_t* currentAddress = scanStart + i;
-        if(::ComparePattern(currentAddress, parsedPattern))
-        {
-            return (uintptr_t)currentAddress;
-        }
-    }
-    return 0;
+    const uint8_t* start = (const uint8_t*)libStart;
+    return (uintptr_t)FindPatternNext(start, start + (scanLen - patLen), fixed);
 }
 
 void AML::PatchForThumb(bool forThumb)
@@ -905,34 +949,26 @@ uintptr_t AML::ReadPointerChain(uintptr_t baseAddr, std::initializer_list<int> o
 std::vector<uintptr_t> AML::FindAllPatterns(const char* pattern, uintptr_t libStart, uintptr_t scanLen)
 {
     std::vector<uintptr_t> foundAddresses;
+    std::vector<PatternByte> fixed;
+    size_t patLen = ParsePattern(pattern, fixed);
+    if(!libStart || !patLen || scanLen < patLen) return foundAddresses;
 
-    std::vector<int> parsedPattern = ParsePattern(pattern);
-    if(parsedPattern.empty()) return foundAddresses;
-
-    size_t patternLen = parsedPattern.size();
-    if(scanLen < patternLen) return foundAddresses;
-
-    uint8_t* scanStart = reinterpret_cast<uint8_t*>(libStart);
-    size_t searchLength = scanLen - patternLen;
-    for(size_t i = 0; i <= searchLength; ++i)
+    const uint8_t* cur = (const uint8_t*)libStart;
+    const uint8_t* end = cur + (scanLen - patLen);
+    while(const uint8_t* hit = FindPatternNext(cur, end, fixed))
     {
-        const uint8_t* currentAddress = scanStart + i;
-        if(::ComparePattern(currentAddress, parsedPattern))
-        {
-            foundAddresses.push_back(reinterpret_cast<uintptr_t>(currentAddress));
-        }
+        foundAddresses.push_back((uintptr_t)hit);
+        cur = hit + 1;
     }
     return foundAddresses;
 }
 
 bool AML::ComparePattern(uintptr_t addr, const char* pattern)
 {
-    if(!addr || !pattern || !pattern[0]) return false;
-
-    std::vector<int> parsedPattern = ParsePattern(pattern);
-    if(parsedPattern.empty()) return false;
-
-    return ::ComparePattern((uint8_t*)addr, parsedPattern);
+    if(!addr) return false;
+    std::vector<PatternByte> fixed;
+    if(!ParsePattern(pattern, fixed)) return false;
+    return MatchPattern((const uint8_t*)addr, fixed);
 }
 
 void AML::ShowDialog(const char* title, const char* message, const char* buttonText, int styleResource)
