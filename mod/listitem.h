@@ -10,13 +10,13 @@
     unsigned int nCount; \
     typedef __cls_name MyClass; \
     \
-    inline unsigned int Count() { __cls_name *self = this; __asm__("" : "+r"(self)); return !self ? 0 : First()->nCount; } \
+    inline unsigned int Count() { __cls_name *self = this; __asm__("" : "+r"(self)); return !self ? 0 : self->First()->nCount; } \
     inline __cls_name *First() \
     { \
         __cls_name *first = this; \
         __asm__("" : "+r"(first)); \
         if(!first) return NULL; \
-        if(first->pPrev == this) { first->pPrev = NULL; return this; } \
+        if(first->pPrev == first) { first->pPrev = NULL; return first; } \
         while(first->pPrev != NULL) first = first->pPrev; \
         return first; \
     } \
@@ -24,7 +24,7 @@
     { \
         __cls_name *last = this; \
         __asm__("" : "+r"(last)); \
-        if(!this) return NULL; \
+        if(!last) return NULL; \
         while(last->pNext != NULL) last = last->pNext; \
         return last; \
     } \
@@ -34,6 +34,7 @@
     } \
     inline void Push(__cls_name **listPtr) \
     { \
+        if(!listPtr) return; \
         __cls_name*& list = *listPtr; \
         pPrev = NULL; \
         if(list == NULL) { \
@@ -61,6 +62,9 @@
                 list = NULL; \
             } \
         } \
+        else if(!pPrev) { \
+            return false; \
+        } \
         else if(list->pLast == this) { \
             list->pLast = pPrev; \
             pPrev->pNext = NULL; \
@@ -75,7 +79,8 @@
     } \
     inline bool InList(__cls_name **listPtr) \
     { \
-        LIST_FOR(*listPtr) { \
+        if(!listPtr) return false; \
+        LIST_FOR_FAST(*listPtr) { \
             if(item == this) return true; \
         } \
         return false; \

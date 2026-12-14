@@ -1,4 +1,5 @@
-#pragma once
+#ifndef __LISTITEM_H
+#define __LISTITEM_H
 
 #include <stddef.h> // use of undeclared identifier 'NULL'
 
@@ -9,19 +10,21 @@
     unsigned int nCount; \
     typedef __cls_name MyClass; \
     \
-    inline unsigned int Count() { return !this ? 0 : First()->nCount; } \
+    inline unsigned int Count() { __cls_name *self = this; __asm__("" : "+r"(self)); return !self ? 0 : self->First()->nCount; } \
     inline __cls_name *First() \
     { \
-        if(!this) return NULL; \
         __cls_name *first = this; \
-        if(first->pPrev == this) { first->pPrev = NULL; return this; } \
+        __asm__("" : "+r"(first)); \
+        if(!first) return NULL; \
+        if(first->pPrev == first) { first->pPrev = NULL; return first; } \
         while(first->pPrev != NULL) first = first->pPrev; \
         return first; \
     } \
     inline __cls_name *CalcLast() \
     { \
-        if(!this) return NULL; \
         __cls_name *last = this; \
+        __asm__("" : "+r"(last)); \
+        if(!last) return NULL; \
         while(last->pNext != NULL) last = last->pNext; \
         return last; \
     } \
@@ -31,6 +34,7 @@
     } \
     inline void Push(__cls_name **listPtr) \
     { \
+        if(!listPtr) return; \
         __cls_name*& list = *listPtr; \
         pPrev = NULL; \
         if(list == NULL) { \
@@ -58,6 +62,9 @@
                 list = NULL; \
             } \
         } \
+        else if(!pPrev) { \
+            return false; \
+        } \
         else if(list->pLast == this) { \
             list->pLast = pPrev; \
             pPrev->pNext = NULL; \
@@ -72,7 +79,8 @@
     } \
     inline bool InList(__cls_name **listPtr) \
     { \
-        LIST_FOR(*listPtr) { \
+        if(!listPtr) return false; \
+        LIST_FOR_FAST(*listPtr) { \
             if(item == this) return true; \
         } \
         return false; \
@@ -100,3 +108,5 @@
 #define LIST_FOR_REVERSE(__list) for(auto item = __list ? __list->pLast : NULL, itemPrev = item ? item->pPrev : NULL; item != NULL; item = itemPrev, itemPrev = item ? item->pPrev : NULL)
 #define LIST_FOR_REVERSE_FAST(__list) for(auto item = __list ? __list->pLast : NULL; item != NULL; item = item->pPrev)
 #define LIST_RESET(__list, __resetFunc) LIST_FOR(__list) { __resetFunc(); item->Remove(&__list); }
+
+#endif // __LISTITEM_H
