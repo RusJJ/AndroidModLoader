@@ -874,31 +874,63 @@ jobject AML::GetInjectedSmaliDEX(const char* className)
     return NULL;
 }
 
-void AML::GetDisplaySize(int* width, int* height)
+static std::mutex g_DisplayMutex;
+static std::atomic<bool> g_bDisplayMetricsReady(false);
+static jmethodID g_GetResourcesMethod = NULL, g_GetDisplayMetricsMethod = NULL;
+static jfieldID g_WidthPixelsField = NULL, g_HeightPixelsField = NULL, g_DensityDpiField = NULL;
+
+static jobject GetDisplayMetrics(JNIEnv* env)
 {
-    JNIEnv* env = GetCurrentJNI();
-    if (!env) return;
-
     jobject context = ::GetCurrentContext();
-    if(!context) return;
+    if(!env || !context) return NULL;
 
-    auto resources = MakeJNILocalRef(env, CallJavaMethod<jobject>(context, "getResources", "()Landroid/content/res/Resources;"));
-    if(!resources.Get()) return;
-    auto displayMetrics = MakeJNILocalRef(env, CallJavaMethod<jobject>(resources.Get(), "getDisplayMetrics", "()Landroid/util/DisplayMetrics;"));
-    if(!displayMetrics.Get()) return;
-    
-    auto dmClass = MakeJNILocalRef(env, env->GetObjectClass(displayMetrics.Get()));
-    if(!dmClass.Get())
+    if(!g_bDisplayMetricsReady)
     {
-        if(env->ExceptionCheck()) env->ExceptionClear();
-        return;
+        std::lock_guard<std::mutex> lock(g_DisplayMutex);
+        if(!g_bDisplayMetricsReady)
+        {
+            auto ctxCls = MakeJNILocalRef(env, env->FindClass("android/content/Context"));
+            auto resCls = MakeJNILocalRef(env, env->FindClass("android/content/res/Resources"));
+            auto dmCls = MakeJNILocalRef(env, env->FindClass("android/util/DisplayMetrics"));
+            if(ctxCls.Get() && resCls.Get() && dmCls.Get())
+            {
+                g_GetResourcesMethod = env->GetMethodID(ctxCls.Get(), "getResources", "()Landroid/content/res/Resources;");
+                g_GetDisplayMetricsMethod = env->GetMethodID(resCls.Get(), "getDisplayMetrics", "()Landroid/util/DisplayMetrics;");
+                g_WidthPixelsField = env->GetFieldID(dmCls.Get(), "widthPixels", "I");
+                g_HeightPixelsField = env->GetFieldID(dmCls.Get(), "heightPixels", "I");
+                g_DensityDpiField = env->GetFieldID(dmCls.Get(), "densityDpi", "I");
+            }
+            if(env->ExceptionCheck()) env->ExceptionClear();
+            if(!g_GetResourcesMethod || !g_GetDisplayMetricsMethod || !g_WidthPixelsField || !g_HeightPixelsField || !g_DensityDpiField) return NULL;
+            g_bDisplayMetricsReady = true;
+        }
     }
 
-    jfieldID widthField = env->GetFieldID(dmClass.Get(), "widthPixels", "I");
-    jfieldID heightField = env->GetFieldID(dmClass.Get(), "heightPixels", "I");
-    if(env->ExceptionCheck()) env->ExceptionClear();
-    if(width && widthField)  *width  = env->GetIntField(displayMetrics.Get(), widthField);
-    if(height && heightField) *height = env->GetIntField(displayMetrics.Get(), heightField);
+    auto resources = MakeJNILocalRef(env, env->CallObjectMethod(context, g_GetResourcesMethod));
+    if(env->ExceptionCheck() || !resources.Get())
+    {
+        env->ExceptionClear();
+        return NULL;
+    }
+    jobject dm = env->CallObjectMethod(resources.Get(), g_GetDisplayMetricsMethod);
+    if(env->ExceptionCheck())
+    {
+        env->ExceptionClear();
+        return NULL;
+    }
+    return dm;
+}
+
+void AML::GetDisplaySize(int* width, int* height)
+{
+    if(!width && !height) return;
+
+    JNIEnv* env = GetCurrentJNI();
+    auto dm = MakeJNILocalRef(env, GetDisplayMetrics(env));
+    if(!dm.Get()) return;
+
+    if(width) *width = env->GetIntField(dm.Get(), g_WidthPixelsField);
+    if(height) *height = env->GetIntField(dm.Get(), g_HeightPixelsField);
 }
 
 std::unordered_map<uintptr_t, size_t> g_PointerSizesMap;
@@ -1036,24 +1068,23 @@ bool AML::RemoveDir(const char* path, bool recursive)
 bool AML::CreateDirRecursive(const char* path)
 {
     if(!path || !path[0]) return false;
+    if(IsDirectory(path)) return true;
 
-    char tmp[256];
-    snprintf(tmp, sizeof(tmp), "%s", path);
+    std::string tmp(path);
+    while(tmp.size() > 1 && tmp.back() == '/') tmp.pop_back();
+    if(tmp == "/") return true;
 
-    size_t len = strlen(tmp);
-    if(len == 0) return false;
-    if(tmp[len - 1] == '/') tmp[len - 1] = 0;
-
-    for(char *p = tmp + 1; *p; ++p)
+    for(size_t i = 1; i < tmp.size(); ++i)
     {
-        if(*p == '/')
+        if(tmp[i] == '/')
         {
-            *p = 0;
-            mkdir(tmp, 0777);
-            *p = '/';
+            tmp[i] = 0;
+            mkdir(tmp.c_str(), 0777);
+            tmp[i] = '/';
+            while(i + 1 < tmp.size() && tmp[i + 1] == '/') ++i;
         }
     }
-    return (mkdir(tmp, 0777) == 0 || errno == EEXIST);
+    return (mkdir(tmp.c_str(), 0777) == 0 || (errno == EEXIST && IsDirectory(tmp.c_str())));
 }
 
 // The visible screen. Global refs are never deleted, a mod may still hold one from an earlier call
@@ -1530,15 +1561,25 @@ uint32_t AML::GetStringHash(const char* str, size_t len)
 
 uint32_t AML::GetCRC32(const void* str, size_t len)
 {
+    if(!str || !len) return 0;
+
+    static uint32_t crcTable[256];
+    static const uint32_t* table = []()
+    {
+        for(uint32_t i = 0; i < 256; ++i)
+        {
+            uint32_t c = i;
+            for(int j = 0; j < 8; ++j) c = (c & 1) ? ((c >> 1) ^ 0xEDB88320) : (c >> 1);
+            crcTable[i] = c;
+        }
+        return crcTable;
+    }();
+
     const uint8_t* bytes = (const uint8_t*)str;
     uint32_t crc = 0xFFFFFFFF;
-    for(size_t i = 0; i < len; i++)
+    for(size_t i = 0; i < len; ++i)
     {
-        crc ^= bytes[i];
-        for(int j = 0; j < 8; ++j)
-        {
-            crc = (crc >> 1) ^ (0xEDB88320 & (-(crc & 1)));
-        }
+        crc = (crc >> 8) ^ table[(crc ^ bytes[i]) & 0xFF];
     }
     return ~crc;
 }
@@ -1721,36 +1762,52 @@ const char* AML::GetSystemLanguage()
 int AML::GetDisplayDPI()
 {
     JNIEnv* env = GetCurrentJNI();
-    jobject context = ::GetCurrentContext();
-    if(!env || !context) return 0;
-
-    auto resources = MakeJNILocalRef(env, CallJavaMethod<jobject>(context, "getResources", "()Landroid/content/res/Resources;"));
-    auto displayMetrics = MakeJNILocalRef(env, CallJavaMethod<jobject>(resources.Get(), "getDisplayMetrics", "()Landroid/util/DisplayMetrics;"));
-    if(!displayMetrics.Get()) return 0;
-
-    auto dmClass = MakeJNILocalRef(env, env->GetObjectClass(displayMetrics.Get()));
-    jfieldID dpiField = dmClass.Get() ? env->GetFieldID(dmClass.Get(), "densityDpi", "I") : NULL;
-    if(!dpiField)
-    {
-        if(env->ExceptionCheck()) env->ExceptionClear();
-        return 0;
-    }
-    return env->GetIntField(displayMetrics.Get(), dpiField);
+    auto dm = MakeJNILocalRef(env, GetDisplayMetrics(env));
+    return dm.Get() ? env->GetIntField(dm.Get(), g_DensityDpiField) : 0;
 }
+
+static std::atomic<bool> g_bRefreshRateReady(false);
+static jobject g_DisplayManager = NULL;
+static jmethodID g_GetDisplayMethod = NULL, g_GetRefreshRateMethod = NULL;
 
 float AML::GetRefreshRate()
 {
     JNIEnv* env = GetCurrentJNI();
     if(!env) return 0.0f;
 
-    auto activity = MakeJNILocalRef(env, GetVisibleActivity(env));
-    jobject context = activity.Get() ? activity.Get() : ::GetCurrentContext();
-    if(!context) return 0.0f;
+    if(!g_bRefreshRateReady)
+    {
+        std::lock_guard<std::mutex> lock(g_DisplayMutex);
+        if(!g_bRefreshRateReady)
+        {
+            if(!g_DisplayManager) g_DisplayManager = NewSystemServiceRef("display");
+            if(!g_DisplayManager) return 0.0f;
 
-    auto serviceName = MakeJNILocalRef(env, env->NewStringUTF("window"));
-    auto windowManager = MakeJNILocalRef(env, CallJavaMethod<jobject>(context, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;", serviceName.Get()));
-    auto display = MakeJNILocalRef(env, CallJavaMethod<jobject>(windowManager.Get(), "getDefaultDisplay", "()Landroid/view/Display;"));
-    return CallJavaMethod<jfloat>(display.Get(), "getRefreshRate", "()F");
+            auto dmCls = MakeJNILocalRef(env, env->FindClass("android/hardware/display/DisplayManager"));
+            auto dispCls = MakeJNILocalRef(env, env->FindClass("android/view/Display"));
+            if(dmCls.Get()) g_GetDisplayMethod = env->GetMethodID(dmCls.Get(), "getDisplay", "(I)Landroid/view/Display;");
+            if(dispCls.Get()) g_GetRefreshRateMethod = env->GetMethodID(dispCls.Get(), "getRefreshRate", "()F");
+            if(env->ExceptionCheck()) env->ExceptionClear();
+            if(!g_GetDisplayMethod || !g_GetRefreshRateMethod) return 0.0f;
+
+            g_bRefreshRateReady = true;
+        }
+    }
+
+    auto display = MakeJNILocalRef(env, env->CallObjectMethod(g_DisplayManager, g_GetDisplayMethod, (jint)0)); // Display.DEFAULT_DISPLAY
+    if(env->ExceptionCheck() || !display.Get())
+    {
+        env->ExceptionClear();
+        return 0.0f;
+    }
+
+    float rate = env->CallFloatMethod(display.Get(), g_GetRefreshRateMethod);
+    if(env->ExceptionCheck())
+    {
+        env->ExceptionClear();
+        return 0.0f;
+    }
+    return rate;
 }
 
 static void KeepScreenOnTask(void* data)
