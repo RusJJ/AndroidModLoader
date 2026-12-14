@@ -29,7 +29,6 @@
 #include <dex_bridge.h>
 #include <httputils.h>
 #include <cryptutils.h>
-JMD5 g_MD5;
 
 char g_szAMLFeatures[2048] = "AML ARMPATCH HOOK CONFIG INTERFACE GLOSS ";
 extern char g_szAppName[256], g_szFakeAppName[256], g_szNativeLibPath[512];
@@ -509,8 +508,11 @@ void AML::FileMD5(const char* path, char* out, size_t out_len)
     if(!out || out_len < MINIMUM_MD5_BUF_SIZE) return;
 
     out[0] = 0;
-    g_MD5.Reset();
-    if(g_MD5.UpdateFile(path)) g_MD5.Get(out, out_len);
+    if(!path || !path[0]) return;
+
+    JMD5 md5;
+    md5.Reset();
+    if(md5.UpdateFile(path)) md5.Get(out, out_len);
 }
 
 int AML::GetModsLoadedCount()
@@ -706,85 +708,6 @@ jobject AML::GetCurrentContext()
     return ::GetCurrentContext();
 }
 
-jobject g_VibratorObject;
-jmethodID g_VibrateLongMethod, g_VibratePatternMethod, g_VibrateCancelMethod;
-bool g_bVibratorInited = false;
-inline bool InitVibroJNI(JNIEnv* env)
-{
-    if(!env) return false;
-    jobject curCtx = ::GetCurrentContext();
-    if(!curCtx) return false;
-
-    if(!g_bVibratorInited)
-    {
-        auto vibratorCls = MakeJNILocalRef(env, env->FindClass("android/os/Vibrator"));
-        if(!vibratorCls.Get()) { if(env->ExceptionCheck()) env->ExceptionClear(); return false; }
-
-        auto contextCls = MakeJNILocalRef(env, env->FindClass("android/content/Context"));
-        if(!contextCls.Get()) { if(env->ExceptionCheck()) env->ExceptionClear(); return false; }
-
-        jmethodID sysServiceMethod = env->GetMethodID(contextCls.Get(), "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;");
-        jfieldID vibratorSrvField = env->GetStaticFieldID(contextCls.Get(), "VIBRATOR_SERVICE", "Ljava/lang/String;");
-        if(!sysServiceMethod || !vibratorSrvField)
-        {
-            if(env->ExceptionCheck()) env->ExceptionClear();
-            return false;
-        }
-        auto vibratorFieldStr = MakeJNILocalRef(env, (jstring)env->GetStaticObjectField(contextCls.Get(), vibratorSrvField));
-        auto localVibrateObject = MakeJNILocalRef(env, env->CallObjectMethod(curCtx, sysServiceMethod, vibratorFieldStr.Get()));
-        if(env->ExceptionCheck()) env->ExceptionClear();
-        g_VibratorObject = localVibrateObject.Get() ? env->NewGlobalRef(localVibrateObject.Get()) : NULL;
-        g_VibrateLongMethod = env->GetMethodID(vibratorCls.Get(), "vibrate", "(J)V");
-        g_VibratePatternMethod = env->GetMethodID(vibratorCls.Get(), "vibrate", "([JI)V");
-        g_VibrateCancelMethod = env->GetMethodID(vibratorCls.Get(), "cancel", "()V");
-
-        if(!g_VibratorObject || !g_VibrateLongMethod || !g_VibratePatternMethod || !g_VibrateCancelMethod)
-        {
-            if(env->ExceptionCheck()) env->ExceptionClear();
-            if(g_VibratorObject)
-            {
-                env->DeleteGlobalRef(g_VibratorObject);
-                g_VibratorObject = NULL;
-            }
-            return false;
-        }
-        g_bVibratorInited = true;
-    }
-    return true;
-}
-void AML::DoVibro(int msTime)
-{
-    if(msTime < 1 || msTime > 3000) return; // do not vibrate THAT MUCH
-
-    JNIEnv* env = GetCurrentJNI();
-    if(!env) return;
-
-    if(InitVibroJNI(env))
-    {
-        env->CallVoidMethod(g_VibratorObject, g_VibrateLongMethod, (jlong)msTime);
-    }
-}
-void AML::DoVibro(jlong* pattern, int patternItems)
-{
-    if(!pattern || patternItems <= 0) return;
-
-    JNIEnv* env = GetCurrentJNI();
-    if(!env) return;
-
-    if(InitVibroJNI(env))
-    {
-        auto patternArray = MakeJNILocalRef(env, env->NewLongArray(patternItems));
-        if(!patternArray.Get()) { if(env->ExceptionCheck()) env->ExceptionClear(); return; }
-        env->SetLongArrayRegion(patternArray.Get(), 0, patternItems, pattern);
-        env->CallVoidMethod(g_VibratorObject, g_VibratePatternMethod, patternArray.Get(), -1);
-    }
-}
-void AML::CancelVibro()
-{
-    JNIEnv* env = GetCurrentJNI();
-    if(env && InitVibroJNI(env)) env->CallVoidMethod(g_VibratorObject, g_VibrateCancelMethod);
-}
-
 static jobject NewSystemServiceRef(const char* name)
 {
     JNIEnv* env = GetCurrentJNI();
@@ -792,8 +715,94 @@ static jobject NewSystemServiceRef(const char* name)
     if(!env || !context) return NULL;
 
     auto serviceName = MakeJNILocalRef(env, env->NewStringUTF(name));
+    if(!serviceName.Get())
+    {
+        if(env->ExceptionCheck()) env->ExceptionClear();
+        return NULL;
+    }
     auto service = MakeJNILocalRef(env, CallJavaMethod<jobject>(context, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;", serviceName.Get()));
     return service.Get() ? env->NewGlobalRef(service.Get()) : NULL;
+}
+
+static std::mutex g_VibroMutex;
+static std::atomic<bool> g_bVibratorInited(false);
+static jobject g_VibratorObject = NULL;
+static jmethodID g_VibrateLongMethod = NULL, g_VibratePatternMethod = NULL, g_VibrateCancelMethod = NULL;
+
+static bool InitVibroJNI(JNIEnv* env)
+{
+    if(g_bVibratorInited) return true;
+    if(!env || !::GetCurrentContext()) return false;
+
+    std::lock_guard<std::mutex> lock(g_VibroMutex);
+    if(g_bVibratorInited) return true;
+
+    auto vibratorCls = MakeJNILocalRef(env, env->FindClass("android/os/Vibrator"));
+    if(!vibratorCls.Get())
+    {
+        if(env->ExceptionCheck()) env->ExceptionClear();
+        return false;
+    }
+
+    jmethodID vibLong = env->GetMethodID(vibratorCls.Get(), "vibrate", "(J)V");
+    jmethodID vibPattern = vibLong ? env->GetMethodID(vibratorCls.Get(), "vibrate", "([JI)V") : NULL;
+    jmethodID vibCancel = vibPattern ? env->GetMethodID(vibratorCls.Get(), "cancel", "()V") : NULL;
+    if(!vibCancel)
+    {
+        if(env->ExceptionCheck()) env->ExceptionClear();
+        return false;
+    }
+
+    jobject vib = NewSystemServiceRef("vibrator");
+    if(!vib) return false;
+
+    g_VibratorObject = vib;
+    g_VibrateLongMethod = vibLong;
+    g_VibratePatternMethod = vibPattern;
+    g_VibrateCancelMethod = vibCancel;
+    g_bVibratorInited = true;
+    return true;
+}
+
+void AML::DoVibro(int msTime)
+{
+    if(msTime < 1 || msTime > 3000) return; // do not vibrate THAT MUCH
+
+    JNIEnv* env = GetCurrentJNI();
+    if(env && InitVibroJNI(env))
+    {
+        env->CallVoidMethod(g_VibratorObject, g_VibrateLongMethod, (jlong)msTime);
+        if(env->ExceptionCheck()) env->ExceptionClear();
+    }
+}
+
+void AML::DoVibro(jlong* pattern, int patternItems)
+{
+    if(!pattern || patternItems <= 0) return;
+
+    JNIEnv* env = GetCurrentJNI();
+    if(env && InitVibroJNI(env))
+    {
+        auto patternArray = MakeJNILocalRef(env, env->NewLongArray(patternItems));
+        if(!patternArray.Get())
+        {
+            if(env->ExceptionCheck()) env->ExceptionClear();
+            return;
+        }
+        env->SetLongArrayRegion(patternArray.Get(), 0, patternItems, pattern);
+        env->CallVoidMethod(g_VibratorObject, g_VibratePatternMethod, patternArray.Get(), -1);
+        if(env->ExceptionCheck()) env->ExceptionClear();
+    }
+}
+
+void AML::CancelVibro()
+{
+    JNIEnv* env = GetCurrentJNI();
+    if(env && InitVibroJNI(env))
+    {
+        env->CallVoidMethod(g_VibratorObject, g_VibrateCancelMethod);
+        if(env->ExceptionCheck()) env->ExceptionClear();
+    }
 }
 
 float AML::GetBatteryLevel()
@@ -1170,35 +1179,47 @@ int AML::ListDir(const char* path, ListDirCallback cb, void* data)
 
 int AML::ReadFileToBuffer(const char* path, char* out, size_t maxLen)
 {
-    if(!path || !out || maxLen == 0) return -1;
+    if(!path || !path[0] || !out || maxLen == 0) return -1;
 
-    int fd = open(path, O_RDONLY);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
     if(fd < 0) return -1;
 
-    ssize_t total = 0, r;
-    while( (r = read(fd, out + total, maxLen - total)) > 0 ) total += r;
+    size_t total = 0;
+    while(total < maxLen)
+    {
+        ssize_t r = read(fd, out + total, maxLen - total);
+        if(r > 0) total += (size_t)r;
+        else if(r == 0) break;
+        else if(errno != EINTR)
+        {
+            close(fd);
+            return -1;
+        }
+    }
     close(fd);
-    return ((r < 0) ? -1 : (int)total);
+    return (int)total;
 }
 
 bool AML::WriteBufferToFile(const char* path, const void* buf, size_t len)
 {
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if(!path || !path[0] || (!buf && len > 0)) return false;
+
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if(fd < 0) return false;
 
     size_t written = 0;
     while(written < len)
     {
         ssize_t w = write(fd, (const char*)buf + written, len - written);
-        if (w <= 0)
+        if(w > 0) written += (size_t)w;
+        else if(w < 0 && errno == EINTR) continue;
+        else
         {
             close(fd);
             return false;
         }
-        written += w;
     }
-    close(fd);
-    return true;
+    return (close(fd) == 0);
 }
 
 bool AML::MoveFile(const char* src, const char* dst)
@@ -1459,9 +1480,12 @@ void AML::DataMD5(void* data, size_t len, char* out, size_t out_len)
     if(!out || out_len < MINIMUM_MD5_BUF_SIZE) return;
 
     out[0] = 0;
-    g_MD5.Reset();
-    g_MD5.Update(data, len);
-    g_MD5.Get(out, out_len);
+    if(!data && len > 0) return;
+
+    JMD5 md5;
+    md5.Reset();
+    if(len > 0) md5.Update(data, len);
+    md5.Get(out, out_len);
 }
 
 int AML::GetLatestDownloadErrorCode()
@@ -1497,9 +1521,16 @@ const char* AML::GetApkPath()
 const char* AML::GetApkMD5()
 {
     InitAppPackageInfo();
-    if(g_szApkMD5[0] == 0 && g_szApkPath[0] != 0)
+    static std::atomic<bool> bApkMd5Ready(false);
+    if(!bApkMd5Ready && g_szApkPath[0] != 0)
     {
-        FileMD5(g_szApkPath, g_szApkMD5, sizeof(g_szApkMD5));
+        static std::mutex apkMd5Mutex;
+        std::lock_guard<std::mutex> lock(apkMd5Mutex);
+        if(!bApkMd5Ready)
+        {
+            FileMD5(g_szApkPath, g_szApkMD5, sizeof(g_szApkMD5));
+            if(g_szApkMD5[0] != 0) bApkMd5Ready = true;
+        }
     }
     return g_szApkMD5;
 }
