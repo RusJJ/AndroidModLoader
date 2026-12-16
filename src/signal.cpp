@@ -1,7 +1,6 @@
 #include <mod/logger.h>
 #include <modslist.h>
 
-#include <fstream>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -35,8 +34,11 @@ static stack_t stackstruct;
 static char signalstack[256 * 1024]; // 256kB
 static char signalbuf[2048]; // 2kB
 #define fd_printf(format, ...) \
-    do{ int _macro_len = snprintf(signalbuf, sizeof(signalbuf), format, ##__VA_ARGS__); \
-        if(_macro_len > 0) write(g_nLogFileFd, signalbuf, _macro_len); } while(0)
+    do { int _macro_len = snprintf(signalbuf, sizeof(signalbuf), format, ##__VA_ARGS__); \
+        if(_macro_len > 0) { \
+            if((size_t)_macro_len >= sizeof(signalbuf)) _macro_len = (int)(sizeof(signalbuf) - 1); \
+            write(g_nLogFileFd, signalbuf, (size_t)_macro_len); \
+        } } while(0)
 #define fd_print(text) write(g_nLogFileFd, text, sizeof(text)-1)
 
 ModDesc* pLastModProcessed = NULL;
@@ -302,7 +304,7 @@ static void DumpHexLines(int fd, const uint8_t* data, int size)
         for(int i = start; i < end; ++i)
         {
             const unsigned char c = data[i];
-            line[len++] = (std::isalnum(c) || std::ispunct(c)) ? (char)c : '.';
+            line[len++] = (c >= 0x21 && c <= 0x7E) ? (char)c : '.';
         }
         line[len++] = ']';
         line[len++] = '\n';
@@ -341,16 +343,13 @@ void Handler(int sig, siginfo_t *si, void *ptr)
     #endif
     uintptr_t faultAddr = (uintptr_t)si->si_addr;
 
-    char path[512], pathText[512];
+    Dl_info dlInfo = {};
+    char path[512];
     snprintf(path, sizeof(path), "%s/aml_crashlog.txt", aml->GetAndroidDataRootPath());
-    snprintf(pathText, sizeof(pathText), "Application has been crashed!\n\nCrashlog should be saved in %s", path);
-    logger->Error("Exception Signal %d - %s (%s)", sig, SignalEnum(sig), CodeEnum(sig, si->si_code));
-    logger->Error("%s", pathText);
 
     g_nLogFileFd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
     if(g_nLogFileFd < 0)
     {
-        logger->Error("Failed to open aml_crashlog.txt !");
         goto skip_logging;
     }
 
@@ -393,29 +392,24 @@ void Handler(int sig, siginfo_t *si, void *ptr)
         break;
     }
 
-    static Dl_info dlInfo;
-    if(PC && dladdr((void*)PC, &dlInfo) != 0)
+    if(PC && dladdr((void*)PC, &dlInfo) != 0 && (dlInfo.dli_fname || dlInfo.dli_fbase))
     {
-        // Success
+        fd_printf("Library base: " PTRFMT "\n", (uintptr_t)dlInfo.dli_fbase);
         if(dlInfo.dli_fname)
         {
-            fd_printf("Library base: " PTRFMT "\n", (uintptr_t)dlInfo.dli_fbase);
             fd_printf("%s + " PTRFMT, GetFilenamePart(dlInfo.dli_fname), (PC - (uintptr_t)dlInfo.dli_fbase));
         }
         else
         {
-            if(!dlInfo.dli_fbase) goto label_unsuccess;
-            fd_printf("Library base: " PTRFMT "\n", (uintptr_t)dlInfo.dli_fbase);
             fd_printf("Program counter: Unknown Lib + " PTRFMT, (PC - (uintptr_t)dlInfo.dli_fbase));
         }
+        if(dlInfo.dli_sname) fd_printf(" (%s)", dlInfo.dli_sname);
     }
     else
     {
-        // Unsuccess
-      label_unsuccess:
+        dlInfo = {};
         fd_printf("Failed to get a library. Program counter: " PTRFMT, PC);
     }
-    if(dlInfo.dli_sname) fd_printf(" (%s)", dlInfo.dli_sname);
 
     char sysprop_str[92];
     fd_print("\n\n----------------------------------------------------\nShort device info:\n");
@@ -643,6 +637,10 @@ void Handler(int sig, siginfo_t *si, void *ptr)
   skip_logging:
     // Mods can malloc, log or dlopen. A frozen thread may hold any of those locks.
     JCrasher::ResumeOtherThreads();
+
+    logger->Error("Exception Signal %d - %s (%s)", sig, SignalEnum(sig), CodeEnum(sig, si->si_code));
+    if(g_nLogFileFd < 0) logger->Error("Failed to open aml_crashlog.txt !");
+    else logger->Error("Application has been crashed!\n\nCrashlog should be saved in %s", path);
 
     logger->Info("Notifying mods about the crash...");
     modlist->ProcessCrash(dlInfo.dli_fname ? GetFilenamePart(dlInfo.dli_fname) : "", sig, si->si_code, (uintptr_t)dlInfo.dli_fbase, mcontext);
